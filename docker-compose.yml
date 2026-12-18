@@ -1,0 +1,125 @@
+# Flight booking: Booking Service (REST) -> Flight Service (gRPC) -> PostgreSQL + Redis (Sentinel).
+# Start everything with: docker compose up --build
+name: flight-booking
+
+x-sentinel: &sentinel
+  image: redis:7.4-alpine
+  # Sentinel rewrites its config file, so it must live in a writable location.
+  command: sh -c "cp /etc/redis/sentinel.conf /tmp/sentinel.conf && exec redis-sentinel /tmp/sentinel.conf"
+  volumes:
+    - ./deployments/redis/sentinel.conf:/etc/redis/sentinel.conf:ro
+  depends_on:
+    - redis-master
+    - redis-replica
+  restart: unless-stopped
+
+services:
+  # ---------- Booking Service ----------
+  booking-service:
+    build:
+      context: .
+      dockerfile: deployments/Dockerfile
+      args:
+        SERVICE: booking
+    ports:
+      - "8080:8080"
+    environment:
+      BOOKING_HTTP_ADDR: ":8080"
+      BOOKING_DATABASE_URL: postgres://booking_user:booking_password@booking-db:5432/booking_db?sslmode=disable
+      FLIGHT_GRPC_TARGET: flight-service:50051
+      FLIGHT_API_KEY: ${FLIGHT_API_KEY:-change-me-to-a-long-random-secret}
+      # gRPC call policy
+      FLIGHT_CALL_TIMEOUT: ${FLIGHT_CALL_TIMEOUT:-2s}
+      RETRY_MAX_ATTEMPTS: ${RETRY_MAX_ATTEMPTS:-3}
+      RETRY_BASE_BACKOFF: ${RETRY_BASE_BACKOFF:-100ms}
+      # circuit breaker
+      CB_FAILURE_THRESHOLD: ${CB_FAILURE_THRESHOLD:-5}
+      CB_WINDOW_SIZE: ${CB_WINDOW_SIZE:-10}
+      CB_OPEN_TIMEOUT: ${CB_OPEN_TIMEOUT:-15s}
+    depends_on:
+      booking-db:
+        condition: service_healthy
+      flight-service:
+        condition: service_started
+    restart: unless-stopped
+
+  booking-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: booking_user
+      POSTGRES_PASSWORD: booking_password
+      POSTGRES_DB: booking_db
+    volumes:
+      - booking-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U booking_user -d booking_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # ---------- Flight Service ----------
+  flight-service:
+    build:
+      context: .
+      dockerfile: deployments/Dockerfile
+      args:
+        SERVICE: flight
+    ports:
+      - "50051:50051" # gRPC (requires the x-api-key metadata header)
+    environment:
+      FLIGHT_GRPC_ADDR: ":50051"
+      FLIGHT_DATABASE_URL: postgres://flight_user:flight_password@flight-db:5432/flight_db?sslmode=disable
+      FLIGHT_API_KEY: ${FLIGHT_API_KEY:-change-me-to-a-long-random-secret}
+      REDIS_SENTINEL_ADDRS: redis-sentinel-1:26379,redis-sentinel-2:26379,redis-sentinel-3:26379
+      REDIS_MASTER_NAME: mymaster
+      CACHE_TTL: ${CACHE_TTL:-5m}
+    depends_on:
+      flight-db:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+    restart: unless-stopped
+
+  flight-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: flight_user
+      POSTGRES_PASSWORD: flight_password
+      POSTGRES_DB: flight_db
+    volumes:
+      - flight-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flight_user -d flight_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # ---------- Redis: master + replica + 3 sentinels (quorum 2) ----------
+  redis-master:
+    image: redis:7.4-alpine
+    command: redis-server --port 6379 --replica-announce-ip redis-master --save "" --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis-replica:
+    image: redis:7.4-alpine
+    command: redis-server --port 6379 --replicaof redis-master 6379 --replica-announce-ip redis-replica --save "" --appendonly no
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis-sentinel-1:
+    <<: *sentinel
+  redis-sentinel-2:
+    <<: *sentinel
+  redis-sentinel-3:
+    <<: *sentinel
+
+volumes:
+  booking-db-data:
+  flight-db-data:

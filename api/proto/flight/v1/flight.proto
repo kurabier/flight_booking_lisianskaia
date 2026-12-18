@@ -1,0 +1,138 @@
+syntax = "proto3";
+
+package flight.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/kurabier/flight_booking_lisianskaia/gen/flight/v1;flightv1";
+
+// FlightService — внутренний gRPC API управления рейсами и местами.
+//
+// Аутентификация: каждый вызов обязан нести metadata "x-api-key" с общим
+// секретом сервисов. Иначе сервер отвечает UNAUTHENTICATED.
+//
+// Денежные суммы передаются в минорных единицах (копейки RUB) как int64,
+// чтобы исключить ошибки округления float.
+//
+// Коды ошибок (бизнес-семантика):
+//   INVALID_ARGUMENT    — некорректные параметры запроса (пустой id, seat_count <= 0, ...).
+//   NOT_FOUND           — рейс / резервация не найдены.
+//   RESOURCE_EXHAUSTED  — недостаточно свободных мест.
+//   FAILED_PRECONDITION — операция невозможна в текущем состоянии (рейс не SCHEDULED,
+//                         резервация уже не ACTIVE и т.п.).
+//   ALREADY_EXISTS      — booking_id уже использован для другой резервации
+//                         (другой рейс / другое число мест).
+//   UNAUTHENTICATED     — нет или неверен API-ключ.
+service FlightService {
+  // Поиск рейсов по маршруту и (опционально) дате. Возвращает только SCHEDULED.
+  rpc SearchFlights(SearchFlightsRequest) returns (SearchFlightsResponse);
+
+  // Получение рейса по ID. NOT_FOUND, если рейса нет.
+  rpc GetFlight(GetFlightRequest) returns (GetFlightResponse);
+
+  // Атомарно проверяет доступность мест, уменьшает available_seats и создаёт
+  // резервацию. Идемпотентна по booking_id: повторный вызов с теми же
+  // параметрами возвращает ту же резервацию и не списывает места повторно.
+  rpc ReserveSeats(ReserveSeatsRequest) returns (ReserveSeatsResponse);
+
+  // Освобождает активную резервацию booking_id и возвращает места рейсу.
+  // Идемпотентна: повторный вызов для уже RELEASED резервации завершается успехом.
+  rpc ReleaseReservation(ReleaseReservationRequest) returns (ReleaseReservationResponse);
+
+  // Изменение цены и/или статуса рейса (административная операция).
+  rpc UpdateFlight(UpdateFlightRequest) returns (UpdateFlightResponse);
+}
+
+enum FlightStatus {
+  FLIGHT_STATUS_UNSPECIFIED = 0;
+  FLIGHT_STATUS_SCHEDULED = 1;
+  FLIGHT_STATUS_DEPARTED = 2;
+  FLIGHT_STATUS_CANCELLED = 3;
+  FLIGHT_STATUS_COMPLETED = 4;
+}
+
+enum ReservationStatus {
+  RESERVATION_STATUS_UNSPECIFIED = 0;
+  RESERVATION_STATUS_ACTIVE = 1;
+  RESERVATION_STATUS_RELEASED = 2;
+  RESERVATION_STATUS_EXPIRED = 3;
+}
+
+message Flight {
+  int64 id = 1;
+  string flight_number = 2;            // например "SU1234"
+  string airline_code = 3;             // IATA-код авиакомпании, "SU"
+  string airline_name = 4;
+  string origin = 5;                   // IATA-код аэропорта вылета, "SVO"
+  string destination = 6;              // IATA-код аэропорта прилёта, "LED"
+  google.protobuf.Timestamp departure_time = 7;
+  google.protobuf.Timestamp arrival_time = 8;
+  int32 total_seats = 9;
+  int32 available_seats = 10;
+  int64 price_minor = 11;              // цена одного места, копейки
+  FlightStatus status = 12;
+}
+
+message SeatReservation {
+  string booking_id = 1;
+  int64 flight_id = 2;
+  int32 seat_count = 3;
+  ReservationStatus status = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+message SearchFlightsRequest {
+  string origin = 1;       // обязателен, IATA (3 заглавные латинские буквы)
+  string destination = 2;  // обязателен, IATA
+  // Если задан, возвращаются рейсы с датой вылета (UTC) равной этой дате.
+  // Учитывается только календарная дата (UTC).
+  google.protobuf.Timestamp date = 3;
+}
+
+message SearchFlightsResponse {
+  repeated Flight flights = 1;
+}
+
+message GetFlightRequest {
+  int64 flight_id = 1;
+}
+
+message GetFlightResponse {
+  Flight flight = 1;
+}
+
+message ReserveSeatsRequest {
+  int64 flight_id = 1;
+  int32 seat_count = 2;
+  // Идентификатор бронирования из Booking Service; ключ идемпотентности.
+  string booking_id = 3;
+}
+
+message ReserveSeatsResponse {
+  SeatReservation reservation = 1;
+  // Рейс после резервирования (актуальные available_seats).
+  Flight flight = 2;
+  // true, если это повторный вызов и резервация уже существовала.
+  bool already_reserved = 3;
+}
+
+message ReleaseReservationRequest {
+  string booking_id = 1;
+}
+
+message ReleaseReservationResponse {
+  SeatReservation reservation = 1;
+  // true, если резервация уже была освобождена ранее.
+  bool already_released = 2;
+}
+
+message UpdateFlightRequest {
+  int64 flight_id = 1;
+  optional int64 price_minor = 2;
+  optional FlightStatus status = 3;
+}
+
+message UpdateFlightResponse {
+  Flight flight = 1;
+}
